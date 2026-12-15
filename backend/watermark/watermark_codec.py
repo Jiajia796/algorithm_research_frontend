@@ -1,6 +1,8 @@
 
 from pathlib import Path
 
+from numbers import Integral
+
 import numpy as np
 import soundfile as sf
 
@@ -25,7 +27,11 @@ def generate_pn(length, key):
     """
     使用固定随机种子生成可重复的 PN 序列。
     """
-    rng = np.random.default_rng(key)
+    if isinstance(length, bool) or not isinstance(length, Integral) or length < 0:
+        raise ValueError("PN length must be a non-negative integer; bool is not allowed")
+    if isinstance(key, bool) or not isinstance(key, Integral) or key < 0:
+        raise ValueError("PN seed must be a non-negative integer; bool is not allowed")
+    rng = np.random.Generator(np.random.PCG64(key))
     return rng.integers(
         0, 2, size=length, dtype=np.uint8
     )
