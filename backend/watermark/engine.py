@@ -10,7 +10,12 @@ from config import WatermarkConfig, InsufficientCapacityError, calculate_capacit
 from embed_zero_demo import embed_bit_zero
 from embed_one_demo import embed_bit_one
 from lcbc import calculate_lcbc
-from payload import payload_hex_to_bits, build_repeated_watermark
+from payload import (
+    PayloadBlockResult,
+    payload_hex_to_bits,
+    build_repeated_watermark,
+    decode_repeated_watermark,
+)
 
 
 @dataclass(frozen=True)
@@ -143,3 +148,109 @@ def embed_watermark(audio, sample_rate, payload_hex, config):
 
     metadata["peak_after"] = float(np.max(np.abs(marked)))
     return EmbedResult(True, marked, None, "Watermark embedding completed", metadata)
+
+
+@dataclass(frozen=True)
+class ExtractResult:
+    ok: bool
+    payload_hex: str | None
+    error_code: str | None
+    message: str
+    blocks: tuple[PayloadBlockResult, ...]
+    metadata: dict
+
+
+def extract_watermark(audio, sample_rate, config):
+    """Extract complete blocks from sample zero using the configured fixed L.
+
+    No host audio, payload truth or embedding metadata is used. Synchronization
+    counts are unknown (None) until all required frame decisions are available.
+    A frame failure aborts extraction without assigning a bit to that frame.
+    """
+    metadata = {
+        "extracted_bits": 0,
+        "valid_blocks": None,
+        "invalid_blocks": None,
+        "sync_success_rate": None,
+        "per_block_diagnostics": [],
+    }
+    try:
+        if not isinstance(config, WatermarkConfig) or config.payload_bits != 32:
+            raise ValueError("extraction requires WatermarkConfig with payload_bits=32")
+        if not isinstance(audio, np.ndarray):
+            raise ValueError("audio must be a NumPy ndarray")
+        if audio.ndim != 2 or audio.shape[1] != 2 or audio.shape[0] == 0:
+            raise ValueError("audio must be nonempty with shape (samples, 2)")
+        if audio.dtype != np.dtype(np.float64):
+            raise ValueError("audio dtype must be float64")
+        if not np.all(np.isfinite(audio)):
+            raise ValueError("audio must contain only finite samples")
+        length = config.frame_length(sample_rate)
+        if sample_rate % config.embed_rate_bps != 0:
+            raise ValueError("sample_rate must be divisible by embed_rate_bps")
+        metadata.update(
+            sample_rate=sample_rate,
+            embed_rate_bps=config.embed_rate_bps,
+            gamma=config.gamma,
+            frame_length=length,
+            coefficient_count=config.coefficient_count(sample_rate),
+            block_length=config.block_length,
+            decision_threshold=config.decision_threshold,
+        )
+        capacity = calculate_capacity(len(audio), sample_rate, config)
+    except InsufficientCapacityError as exc:
+        metadata.update(asdict(exc.capacity))
+        metadata["total_blocks"] = 0
+        return ExtractResult(False, None, "INSUFFICIENT_CAPACITY", str(exc), (), metadata)
+    except (TypeError, ValueError) as exc:
+        return ExtractResult(False, None, "INVALID_ARGUMENT", str(exc), (), metadata)
+
+    metadata.update(
+        total_frames=capacity.total_frames,
+        total_blocks=capacity.repeat_count,
+        unused_frames=capacity.unused_frames,
+        tail_samples=capacity.tail_samples,
+    )
+    bits = np.empty(capacity.embedded_bits, dtype=np.uint8)
+    for index in range(capacity.embedded_bits):
+        start, end = index * length, (index + 1) * length
+        try:
+            rho = float(calculate_lcbc(audio[start:end, 0], audio[start:end, 1], config.gamma))
+            if not np.isfinite(rho):
+                raise ValueError("LCBC is not finite")
+            bits[index] = 0 if rho > config.decision_threshold else 1
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            metadata.update(failed_frame_index=index, failure_reason=reason)
+            return ExtractResult(
+                False, None, "EXTRACTION_FAILED", f"Frame {index} failed: {reason}", (), metadata
+            )
+        metadata["extracted_bits"] += 1
+
+    try:
+        decoded = decode_repeated_watermark(bits, config)
+    except Exception as exc:
+        return ExtractResult(
+            False, None, "DECODE_FAILED", f"{type(exc).__name__}: {exc}", (), metadata
+        )
+    metadata.update(
+        valid_blocks=decoded.valid_blocks,
+        invalid_blocks=decoded.invalid_blocks,
+        sync_success_rate=decoded.sync_success_rate,
+        per_block_diagnostics=[
+            {"block_index": index, "sync_ok": block.sync_ok, "reason": block.reason}
+            for index, block in enumerate(decoded.blocks)
+        ],
+    )
+    valid_ids = {block.payload_hex for block in decoded.blocks if block.sync_ok}
+    if not valid_ids:
+        return ExtractResult(
+            False, None, "NO_VALID_SYNC", "No block passed synchronization checks", decoded.blocks, metadata
+        )
+    if len(valid_ids) > 1:
+        return ExtractResult(
+            False, None, "PAYLOAD_CONFLICT", "Valid blocks contain different copyright IDs", decoded.blocks, metadata
+        )
+    return ExtractResult(
+        True, valid_ids.pop(), None, "Copyright ID recovered from synchronized blocks", decoded.blocks, metadata
+    )
