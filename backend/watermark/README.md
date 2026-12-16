@@ -27,6 +27,7 @@ cd algorithm_research_frontend
 | `watermark_codec.py` | 冻结的 PCG64 PN 接口和旧版编解码兼容接口 |
 | `payload.py` | 32-bit hex 编解码、64-bit 块、PN XOR、逐块同步校验 |
 | `engine.py` | B 部分应调用的正式数组嵌入与提取入口 |
+| `framing.py` | 显式原始长度/比例上下文、绝对边界映射和分帧计划 |
 | `tests/test_*.py` | 配置、协议、嵌入和提取单元测试 |
 | `tests/validate_engine_a9_wav.py` | 手动执行的单段真实 WAV 验证 |
 
@@ -100,8 +101,8 @@ metadata 中 bit_zero_count/bit_one_count 为计划比特数量，successful_fra
 
 ## 独立提取接口
 
-```python
-extract_watermark(audio, sample_rate, config)
+```text
+extract_watermark(audio, sample_rate, config, *, reframe=None)
 ```
 
 使用收到的 float64 双声道数组、44100 Hz 和正确配置，包括 PN seed。无需原始宿主音频、原版权 ID 或嵌入返回对象。返回 `ExtractResult`：
@@ -114,7 +115,7 @@ extract_watermark(audio, sample_rate, config)
 | `blocks` | 各块 PayloadBlockResult 的不可变 tuple，保留顺序 |
 | `metadata` | 容量、实际提取位数、同步统计和逐块诊断 |
 
-从采样点0起按固定 L 分帧，按接收长度独立计算 K，仅提取完整的 K*64 帧。调用现有 LCBC，严格按论文公式 (25) 使用 rho>threshold 判0，其余有限值判1，等于阈值判1。零方差异常、NaN/Inf 或 LCBC 失败返回 `EXTRACTION_FAILED` 并保留失败帧位置，不将无效值默认为1。
+不传 reframe 时，从采样点0起按固定 L 分帧，按接收长度独立计算 K，仅提取完整的 K*64 帧。调用现有 LCBC，严格按论文公式 (25) 使用 rho>threshold 判0，其余有限值判1，等于阈值判1。零方差异常、NaN/Inf 或 LCBC 失败返回 `EXTRACTION_FAILED` 并保留失败帧位置，不将无效值默认为1。
 
 比特序列交给已有 payload 解码：使用相同 PN 解扰，比较两份解密同步码。每块包含 sync_ok、payload_bits（成功时 tuple）、payload_hex、reason。双码不相同返回 sync_mismatch 并隐藏该块版权信息。按论文规则比较双码彼此相等，无需额外匹配固定原始码。
 
@@ -191,4 +192,96 @@ A9-1已完成一次真实验证，未在本轮文档整理时重复：
 
 ## 当前限制
 
-真实联合闭环仅验证一段素材、10 bps、无攻击、固定帧起点。20 bps、未知采样偏移搜索、时间缩放后的重分帧和完整攻击实验尚未完成。独立提取接口没有真值，也不输出完整提取比特流，因此当前不报告正式64-bit BER。同步率与载荷正确率分别记录。依赖锁定、并发接入和最终课程前后端部署交付仍待后续阶段。
+真实联合闭环与整体Fourier重采样对照目前仅验证一段素材、10 bps、起点对应的条件。20 bps真实联合验证、未知采样偏移搜索、保持音调的时间伸缩及完整攻击实验尚未完成。受控重分帧接口和DOUBLE/PCM16结果见下节。独立提取接口没有真值，也不输出完整提取比特流，因此当前不报告正式64-bit BER。同步率与载荷正确率分别记录。依赖锁定、并发接入和最终课程前后端部署交付仍待后续阶段。
+
+
+## A8-2 受控整体缩放重分帧
+
+旧三参数调用继续使用固定分帧。新增关键字 `reframe` 显式提供辅助信息：
+
+```python
+from config import WatermarkConfig
+from framing import ReframeContext
+from engine import extract_watermark
+
+cfg = WatermarkConfig()
+# 两种方式择一。original_sample_count 是原始整段每声道采样点数。
+context = ReframeContext(original_sample_count=563712)
+# 或明确提供 接收长度/原始长度 的比例，例如：
+# context = ReframeContext(length_scale=1.10)
+result = extract_watermark(received_audio, 44100, cfg, reframe=context)
+```
+
+这是一项本组工程补充，以两声道共享、全文件均匀时间缩放及采样点0保持对应为前提。只使用明确传入的辅助信息和接收音频，不读取原始波形、版权真值或嵌入结果。没有未知偏移搜索、裁剪恢复、局部抖动纠正或自动估计比例。
+
+新增 `framing.py` 提供 frozen `ReframeContext`、`ReframePlan` 和 `build_reframe_plan(received_sample_count, sample_rate, config, context)`。上下文两字段 original_sample_count/length_scale 必须恰好提供一个。原始长度须为正整数，比例须为有限正数，bool拒绝。
+
+已知原始采样点数 S 时，取接收长度 R，以有理数 r=R/S 表示比例。复用原有容量函数按 S 计算原始 N、K、unused_frames 和 tail_samples。只为前 K*B 个水印帧构造边界：b_j=round_half_up(j*L*R/S)。使用整数算术按最近整数、半值向上取整，每个绝对边界独立计算。接收第j帧为 audio[b_j:b_(j+1)]，不将尾部采样点均摊进全部原始帧，也不累加一个取整后的新帧长。
+
+仅给比例 r 时，将其十进制表示转成有理数，以 floor(R/r) 作为原始长度估计，并按相同方法求容量及映射边界。该路径 metadata 标记 capacity_is_estimated=True；输入比例的精度和接收长度舍入可能导致容量临界处少算一帧或一组。优先使用实际原始采样点数。这里没有通过同步结果自动修正比例或容量。
+
+每个接收帧的实际长度 L_j 可以相差一个采样点。沿用现有 calculate_lcbc，由它根据实际长度计算 M_j=floor(gamma*L_j)，阈值及PN解码规则保持相同。重复/倒退边界、越界、过短帧及M_j<2都明确拒绝，不裁剪边界来隐藏问题。
+
+提取 metadata 的 framing_mode 区分 fixed/controlled_reframe。受控模式记录原始长度（比例路径为None）、接收长度、planning_sample_count、容量是否估计、scale_numerator/scale_denominator、scale_source 和 boundary_rounding。frame_length/coefficient_count 为None，实际值列在 frame_lengths/coefficient_counts，frame_boundaries记录映射边界，original_frame_length记录原始L。total_frames、unused_frames、tail_samples均属于原始规划网格；source_unused_frames/source_tail_samples进一步明确其含义，比例路径下这些值也是估计值。received_unprocessed_samples 是最后一个已处理边界之后的接收采样点数。
+
+当容量不足时沿用 INSUFFICIENT_CAPACITY，映射参数或边界非法返回 INVALID_ARGUMENT。LCBC和块解码失败保持原有错误处理。没有修改嵌入引擎、算法配置、DCT、LCBC、Algorithm 1/2或PN协议。
+
+本阶段新增10项单元测试，连同原有测试共66项通过。测试使用数值边界计算和mock LCBC调度，覆盖比例1恒等、非整数长度、半值取整、63/64/65帧、尾部、比例估计、非法上下文及原接口兼容。实际整体Fourier重采样结果见下节。此处单元测试只验证边界计算和调度，不作为真实攻击效果证据。
+
+
+## A8-3/A8-4 真实重采样与PCM16回读对照
+
+A部分继续提供 `embed_watermark()` 和 `extract_watermark()`，B负责读写、攻击、评价、API、前端和部署。`reframe` 是可选关键字参数，旧调用兼容。B调用受控模式时应保存并显式提供原始音频每声道采样点数，或提供定义明确的接收长度/原始长度比例。这里的原始采样点数是整段长度，不是嵌入位数，也不是两声道长度之和。
+
+已知固定帧条件下直接调用：
+
+```python
+from config import WatermarkConfig
+from engine import extract_watermark
+
+config = WatermarkConfig()
+result = extract_watermark(audio, 44100, config)
+```
+
+受控模式按上节传 `ReframeContext(original_sample_count=563712)`。它只需要长度辅助信息，不需要原始波形或预先知道版权ID。适用前提是起点对应、整体长度近似均匀变化。完全未知采样起点搜索、任意局部剪切及非均匀抖动自动纠正仍未实现。
+
+论文核心方法包括DCT、LCBC、Algorithm 1/2、PN加扰、双同步码及相关系数判决。本组工程补充包括已知原始长度或比例条件下的受控重分帧、离散边界映射及其异常处理。受控重分帧不是完全未知条件下的自动同步。
+
+本次素材为44100 Hz双声道，每声道563712点，正式默认配置10 bps，64-bit水印，版权ID A1B2C3D4。使用 `scipy.signal.resample(audio, target_samples, axis=0, window=None)`，左右声道统一处理，保存采样率仍为44100 Hz。Fourier重采样改变时长及音调，不等同于保持音调的时间伸缩。
+
+| 条件 | 文件格式 | 实际采样点数 | 固定模式同步通过/总块数 | 受控模式同步通过/总块数 | 受控模式ID及正确性 |
+| --- | --- | ---: | --- | --- | --- |
+| 无攻击 | 原带水印PCM16 | 563712 | 1/1 | 1/1 | A1B2C3D4，正确 |
+| 90%长度 | DOUBLE | 507341 | 0/1 | 1/1 | A1B2C3D4，正确 |
+| 90%长度 | PCM16 | 507341 | 0/1 | 1/1 | A1B2C3D4，正确 |
+| 110%长度 | DOUBLE | 620083 | 0/2 | 1/1 | A1B2C3D4，正确 |
+| 110%长度 | PCM16 | 620083 | 0/2 | 1/1 | A1B2C3D4，正确 |
+
+实际长度比分别约0.900000354791099和1.099999645208901。受控帧长分别为3969和4851点。固定模式在两个重采样条件下均返回NO_VALID_SYNC，所有完整块及其失败原因都保留；110%下两模式块数不同，不能将它们视为同等样本量的BER比较。
+
+DOUBLE与PCM16回读后最终版权恢复结果一致，无LCBC计算异常或载荷冲突。PCM16保存前峰值分别为0.2408498557253771、0.24215519592607573，回读后分别为0.2408447265625、0.24212646484375。保存范围检查通过，未削波、裁剪或归一化。最大量化误差约3.05173e-5。原始文件、基线水印WAV及既有DOUBLE结果的哈希保持一致。
+
+这些结果只适用于当前单段素材和上述方法。不能据此推断所有音频的恢复能力。同步通过率与版权ID正确性分别记录，没有计算64-bit BER。当前提取诊断也没有逐帧LCBC，因此未宣称已定位具体判决翻转帧。
+
+### 从项目根目录运行验证脚本
+
+沿用环境章节的导入方式：
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path backend/watermark).Path
+.venv/Scripts/python.exe -B -m unittest discover -s backend/watermark/tests -v
+# 如需在另一个环境复现实验，按以下顺序逐项运行：
+.venv/Scripts/python.exe -B -X utf8 backend/watermark/tests/validate_engine_a9_wav.py
+.venv/Scripts/python.exe -B -X utf8 backend/watermark/tests/validate_reframe_a8.py
+.venv/Scripts/python.exe -B -X utf8 backend/watermark/tests/validate_reframe_pcm16_a8.py
+```
+
+单元测试共66项，不依赖本地音频。三份手动验证脚本依赖本地文件，具体为：
+
+1. A9脚本需要 `backend/data/test.wav`，生成 `backend/output/watermarked_engine_a9.wav` 和 `engine_a9_validation.json`。
+2. DOUBLE对照脚本需要上述原始test.wav及基线水印WAV，并校验原始长度恰为563712点。它创建 `backend/output/reframe_a8_validation/`，写入 `length_90_percent.wav`、`length_110_percent.wav`（DOUBLE）及 `comparison.json`。
+3. PCM16脚本依赖基线水印WAV、原始test.wav、此前两份DOUBLE WAV和comparison.json。它会验证输入哈希、配置以及新重采样与既有DOUBLE数组完全一致，再生成 `_pcm16.wav` 后缀文件及 `comparison_pcm16.json`。若依赖版本改变导致重采样不一致，脚本会明确失败，不能改数据强行通过。
+
+所有脚本使用真实引擎，不使用mock或私人绝对路径。原始素材及实验输出均未上传，克隆后必须自行提供合法的符合要求的素材。使用其他素材时不能直接套用本报告结果；A8脚本的563712点校验限定了本轮实验。所有输出均被Git忽略。已有文件或实验目录存在时脚本拒绝覆盖，保留旧结果后再决定是否在独立工作副本复验。
+
+本轮成果整理只重新运行66项单元测试及导入检查，没有重复处理真实音频。

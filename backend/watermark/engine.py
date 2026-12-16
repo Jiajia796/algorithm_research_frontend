@@ -10,6 +10,7 @@ from config import WatermarkConfig, InsufficientCapacityError, calculate_capacit
 from embed_zero_demo import embed_bit_zero
 from embed_one_demo import embed_bit_one
 from lcbc import calculate_lcbc
+from framing import build_reframe_plan
 from payload import (
     PayloadBlockResult,
     payload_hex_to_bits,
@@ -160,8 +161,8 @@ class ExtractResult:
     metadata: dict
 
 
-def extract_watermark(audio, sample_rate, config):
-    """Extract complete blocks from sample zero using the configured fixed L.
+def extract_watermark(audio, sample_rate, config, *, reframe=None):
+    """Extract complete blocks from sample zero, optionally mapping known scaling.
 
     No host audio, payload truth or embedding metadata is used. Synchronization
     counts are unknown (None) until all required frame decisions are available.
@@ -197,7 +198,29 @@ def extract_watermark(audio, sample_rate, config):
             block_length=config.block_length,
             decision_threshold=config.decision_threshold,
         )
-        capacity = calculate_capacity(len(audio), sample_rate, config)
+        plan = None
+        metadata["framing_mode"] = "fixed" if reframe is None else "controlled_reframe"
+        if reframe is None:
+            capacity = calculate_capacity(len(audio), sample_rate, config)
+        else:
+            plan = build_reframe_plan(len(audio), sample_rate, config, reframe)
+            capacity = plan.capacity
+            metadata.update(
+                original_sample_count=plan.original_sample_count,
+                received_sample_count=plan.received_sample_count,
+                planning_sample_count=plan.planning_sample_count,
+                capacity_is_estimated=plan.capacity_is_estimated,
+                scale_numerator=plan.scale_numerator,
+                scale_denominator=plan.scale_denominator,
+                scale_source="original_sample_count" if not plan.capacity_is_estimated else "length_scale",
+                boundary_rounding="nearest_half_up",
+                original_frame_length=length,
+                frame_length=None,
+                coefficient_count=None,
+                frame_boundaries=plan.boundaries,
+                frame_lengths=plan.frame_lengths,
+                coefficient_counts=plan.coefficient_counts,
+            )
     except InsufficientCapacityError as exc:
         metadata.update(asdict(exc.capacity))
         metadata["total_blocks"] = 0
@@ -211,9 +234,17 @@ def extract_watermark(audio, sample_rate, config):
         unused_frames=capacity.unused_frames,
         tail_samples=capacity.tail_samples,
     )
+    if plan is not None:
+        # Existing unused_frames/tail_samples describe the source planning grid.
+        metadata["source_unused_frames"] = capacity.unused_frames
+        metadata["source_tail_samples"] = capacity.tail_samples
+        metadata["received_unprocessed_samples"] = len(audio) - plan.boundaries[-1]
     bits = np.empty(capacity.embedded_bits, dtype=np.uint8)
     for index in range(capacity.embedded_bits):
-        start, end = index * length, (index + 1) * length
+        if plan is None:
+            start, end = index * length, (index + 1) * length
+        else:
+            start, end = plan.boundaries[index:index + 2]
         try:
             rho = float(calculate_lcbc(audio[start:end, 0], audio[start:end, 1], config.gamma))
             if not np.isfinite(rho):
