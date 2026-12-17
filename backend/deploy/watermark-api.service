@@ -1,0 +1,16 @@
+[Unit]
+Description=LCBC Audio Watermark FastAPI Service
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/algorithm_research_frontend
+Environment="PYTHONPATH=/opt/algorithm_research_frontend/backend/watermark"
+Environment="PUBLIC_BASE_URL=https://YOUR-DOMAIN.COM"
+Environment="WATERMARK_STORAGE_DIR=/var/tmp/watermark_files"
+Environment="CORS_ALLOW_ORIGINS=*"
+ExecStart=/opt/algorithm_research_frontend/.venv/bin/uvicorn backend.service.api:app --host 127.0.0.1 --port 8000 --workers 2
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
