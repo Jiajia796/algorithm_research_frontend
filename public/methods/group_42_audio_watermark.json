@@ -70,6 +70,13 @@
       "help": "比特 1 的 LCBC 上限阈值（T0 固定为 0.99）。"
     },
     {
+      "name": "boundary_smoothing",
+      "label": "边界平滑（仅嵌入）",
+      "type": "boolean",
+      "default": true,
+      "help": "约 1 ms 的工程后处理，关闭可使用未经平滑的论文复现路径。"
+    },
+    {
       "name": "original_sample_count",
       "label": "原始每声道采样点数 (可选，受控重分帧提取)",
       "type": "integer",
@@ -92,7 +99,7 @@
   "examples": [
     {
       "title": "双声道 WAV 10 bps 水印嵌入样例",
-      "description": "使用真实 LCBC 引擎对 44.1 kHz 双声道 WAV 嵌入版权 ID A1B2C3D4，对比嵌入前后听感无明显失真且可无损提取。",
+      "description": "本组用 Python 合成的 16 秒原创电子纯音乐。以 10 bps 嵌入 A1B2C3D4 后应用约 1 ms 边界平滑。PCM16 保存回读后，两组水印均通过同步校验并恢复该 ID。",
       "input": {
         "src": "samples/group_42_audio_watermark/input.wav",
         "kind": "audio",
@@ -108,7 +115,8 @@
         "payload_hex": "A1B2C3D4",
         "embed_rate_bps": "10",
         "pn_seed": 42,
-        "t1": 0.8
+        "t1": 0.8,
+        "boundary_smoothing": true
       }
     }
   ],

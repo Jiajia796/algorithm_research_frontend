@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from .audio_io import read_stereo_wav, write_stereo_wav
+from .boundary_smoothing import DEMO_SMOOTHING_MS, smooth_embedding_boundaries
 from .engine_adapter import (
     ServiceError,
     embed_audio,
@@ -147,6 +148,9 @@ async def process_audio(
         t_start = time.perf_counter()
 
         if operation == "embed":
+            smoothing = params.get("boundary_smoothing", False)
+            if not isinstance(smoothing, bool):
+                raise ServiceError("INVALID_ARGUMENT", "boundary_smoothing 必须是布尔值", 400)
             payload_hex = str(params.get("payload_hex", "A1B2C3D4")).strip().upper()
             res = embed_audio(audio, sr, payload_hex, cfg)
             if not res.ok or res.audio is None:
@@ -158,7 +162,12 @@ async def process_audio(
 
             out_wav_name = "marked.wav"
             out_wav_path = task_dir / out_wav_name
-            write_stats = write_stereo_wav(out_wav_path, res.audio, sr, allow_clip=True)
+            marked = res.audio
+            if smoothing:
+                frame_length = res.metadata["frame_length"]
+                boundaries = range(frame_length, res.metadata["embedded_bits"] * frame_length + 1, frame_length)
+                marked = smooth_embedding_boundaries(audio, marked, boundaries, sr)
+            write_stats = write_stereo_wav(out_wav_path, marked, sr, allow_clip=not smoothing)
             reloaded, _ = read_stereo_wav(out_wav_path)
             snr_db = compute_snr_db(audio, reloaded)
             elapsed = round(time.perf_counter() - t_start, 4)
@@ -169,6 +178,7 @@ async def process_audio(
                 "method_id": method_id,
                 "task_id": task_id,
                 "payload_hex": payload_hex,
+                "boundary_smoothing_ms": DEMO_SMOOTHING_MS if smoothing else 0,
                 "original_sample_count": int(audio.shape[0]),
                 "snr_db": None if snr_db is None else round(snr_db, 3),
                 "elapsed_s": elapsed,
