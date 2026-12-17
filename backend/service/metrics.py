@@ -94,7 +94,8 @@ def evaluate_run(
         total_compared_bits += n
 
     ber_synced = (wrong_bits / float(total_compared_bits)) if total_compared_bits > 0 else None
-    coverage = 1.0 if total_compared_bits >= expected_bits else (total_compared_bits / float(expected_bits))
+    total_expected_bits = total_blocks * expected_bits
+    coverage = min(1.0, total_compared_bits / float(total_expected_bits)) if total_expected_bits > 0 else 0.0
     exact_match = bool(extracted.ok and extracted.payload_hex == orig_hex)
 
     failure_reason = None
