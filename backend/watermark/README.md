@@ -304,3 +304,30 @@ $env:PYTHONPATH = (Resolve-Path backend/watermark).Path
 10 bps 时，边界相邻样点幅差 P95 从约 0.145 降到原音同位置的 0.033。全段波形 SNR 约 11.43 → 11.44 dB，128 个嵌入帧的固定分帧判决均保持一致。Fourier 重采样会改变时长和音调，受控模式需要原始每声道采样点数。
 
 在仓库根目录使用项目 Python 运行 `python scripts/generate_lcbc_demo_audio.py --output-dir backend/output/g2-g3-reproduction` 可重建三份音频。目录中已有同名文件时脚本会拒绝覆盖。运行 `python scripts/audit_lcbc_boundaries.py` 可复验边界和上表条件，报告、图和实验 WAV 写入忽略目录 `backend/output/`。
+
+## G4 实验评价口径
+
+论文第 6 节式 (45) 报告 BER，并将有同步码的方法的统计限制在同步成功的帧内。本组按《Audio_Watermark_Plan_v02.docx》第 6.2 节把比较范围明确为同步通过块中的 32-bit 版权载荷。
+
+| 输出字段 | 计算口径 |
+| --- | --- |
+| `ber_synced` | 所有同步通过块中的错误载荷位数 / 实际比较载荷位数。同步位不参与。无可比较载荷时输出 CSV `N/A` / JSON `null`。 |
+| `sync_rate` | 同步通过块数 / 实际完成同步校验的块数。提取提前中止时使用引擎返回的实际块数，分母为零时输出 `N/A` / `null`。 |
+| `coverage` | 原始嵌入序号范围内已同步且可比较的载荷位数 /（嵌入端成功写入的块数 × 32 位）。可比较的错误载荷也计入覆盖率。若 3 块中只有 1 块可比较，覆盖率为 32/96。 |
+| `id_status` | `correct` 表示完整 ID 正确；`incorrect` 表示完整 ID 错误；`conflict` 表示有效块之间的 ID 不同；`unavailable` 表示未取得 ID。 |
+| `snr_db` | 音质 SNR。使用时间对齐的原始宿主与攻击前 PCM16 回读水印音频，计算 `10 log10(Σx² / Σ(x−y)²)`。 |
+| `attack_snr_db` | 攻击失真 SNR。比较攻击前 PCM16 水印信号与攻击后的对齐信号。仅用于样点对齐且等长、等采样率的无攻击、AWGN、幅度缩放和零相位低通条件。其他攻击记录 `alignment_unverified`。 |
+
+覆盖率用从样点零开始的块序号匹配原始嵌入块。原始范围以外的检测块单列为 `extra_detected_blocks`，可进入接收端 SyncRate 和 BER，但不计入 Coverage。各块重复同一 ID，序号对应只是受控实验的统计约定；裁剪、错位和非均匀抖动后，没有独立的原始块身份可供确认。已调用提取但没有可比较载荷时，覆盖率为 0；因输入、嵌入、写入或攻击失败而未调用提取时，覆盖率为 N/A。
+
+参考信号零能量、差分零能量或形状不一致时，SNR 输出 N/A。SNR 是本组辅助波形指标，论文 ODG 属于感知音质评价。CSV 和 JSON 同步记录音频名与 SHA-256、攻击参数及种子、嵌入速率、分帧模式、平滑开关、ID 状态、分子分母、两类 SNR 的比较条件及失败原因。同步率图只汇总有定义的结果，实际 0% 同步照常计入。
+
+在仓库根目录使用项目 Python 执行 `python -m pytest -q backend/service/tests/test_experiment_metrics.py` 可复验计算和双格式导出。后续实际运行使用 `backend.service.runner.run_experiment_suite(wav_paths, output_dir, cfg=..., attacks=..., boundary_smoothing=False)`，照常导出 `experiment_results.csv`、`experiment_logs.json` 及有可统计数据时的 `summary_chart.png`。按实验条件显式指定平滑开关，默认走未平滑路径。
+
+## G5/G6 报告数据与图表
+
+[实验成果目录](../../results_group_42/)保留队友提交的 CSV、JSON 和原同步率图。报告使用 `experiment_results_g4.csv` 和 `summary_table_g4.csv`。它们由 `python scripts/summarize_g5_results.py` 从原记录和正式 PCM16 样例生成，无需重跑攻击。历史日志未显式记录速率和平滑开关。10 bps 由样本长度及无攻击对照的 128 帧、2 个完整块交叉核对，关闭平滑来自该批次运行器的直接嵌入和保存路径。
+
+156 条记录涵盖 6 段音频、13 个条件和两种分帧方式。每段原始嵌入 2 块，每条记录检测到 2 块，所以本批修正分母后的覆盖率数值相同。汇总表的 SyncRate 和 Coverage 是逐音频均值，BER 是错误位总数除以比较位总数。重复块没有独立身份，覆盖率的块序号对应属于统计约定。其他五段实验音频未纳入仓库，已归档的日志可以重出表和图。
+
+`attack_sync_ber.png` 对照两种分帧的同步率与载荷 BER。90% / 110% Fourier 重采样下，受控模式平均同步率为 91.7% / 100%，固定模式均为 0%。独立时间缩放与音调缩放在两种模式下均未恢复同步，BER 为 N/A。`waveform_compare.png` 使用网页正式样例的 PCM16 回读信号，样例开启 1 ms 平滑。网页实时波形也直接使用用户将下载的 PCM16 文件回读后的数据。`boundary_comparison_g3.png` 保留 G3 局部边界与误差图。

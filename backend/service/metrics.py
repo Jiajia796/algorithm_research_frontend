@@ -1,12 +1,5 @@
-"""实验评价指标统计模块 (分工 B) — 100% 适配 A 的 ExtractResult / PayloadBlockResult
+"""Experiment metrics for the existing extractor and its repeated payload."""
 
-指标口径：
-- BER_synced : 仅在同步通过块 (block.sync_ok == True) 内按 32-bit 载荷计算；valid_blocks == 0 时为 None (N/A)
-- SyncRate   : valid_blocks / total_blocks
-- Coverage   : (valid_blocks > 0 时有效提取载荷位数 / 期望位数)，无有效块时为 0.0
-- exact_match: extracted.ok 且 payload_hex 与原始 ID 完全一致
-- SNR_dB     : 辅助音质指标（不冒充论文 ODG）
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -20,11 +13,18 @@ from .engine_adapter import ExtractResult, hex_to_bits
 @dataclass
 class MetricsResult:
     ber_synced: float | None
-    sync_success_rate: float
-    coverage: float
+    sync_success_rate: float | None
+    coverage: float | None
     exact_match: bool
+    id_status: str
     valid_blocks: int
     total_blocks: int
+    expected_blocks: int | None
+    expected_payload_bits: int | None
+    wrong_bits: int
+    compared_bits: int
+    covered_payload_bits: int | None
+    extra_detected_blocks: int | None
     frames_tested: int
     snr_db: float | None
     time_s: float
@@ -33,17 +33,16 @@ class MetricsResult:
 
 
 def compute_snr_db(clean_audio: np.ndarray, marked_audio: np.ndarray) -> float | None:
-    c = np.asarray(clean_audio, dtype=np.float64)
-    m = np.asarray(marked_audio, dtype=np.float64)
-    if c.shape != m.shape or c.size == 0:
+    """Compare corresponding samples. Callers must establish time alignment."""
+    clean = np.asarray(clean_audio, dtype=np.float64)
+    marked = np.asarray(marked_audio, dtype=np.float64)
+    if clean.shape != marked.shape or clean.size == 0:
         return None
-    sig_power = float(np.sum(c ** 2))
-    noise_power = float(np.sum((c - m) ** 2))
-    if sig_power <= 1e-15:
+    signal = float(np.sum(clean ** 2))
+    noise = float(np.sum((clean - marked) ** 2))
+    if not np.isfinite(signal) or not np.isfinite(noise) or signal <= 0 or noise <= 0:
         return None
-    if noise_power <= 1e-15:
-        return float("inf")
-    return float(10.0 * np.log10(sig_power / noise_power))
+    return float(10 * (np.log10(signal) - np.log10(noise)))
 
 
 def evaluate_run(
@@ -52,71 +51,60 @@ def evaluate_run(
     clean_audio: np.ndarray,
     marked_audio: np.ndarray,
     seconds: float,
+    *,
+    expected_blocks: int | None = None,
 ) -> MetricsResult:
+    """Evaluate BER over all sync-passing blocks; count coverage by block ordinal."""
+    if expected_blocks is not None and (type(expected_blocks) is not int or expected_blocks < 0):
+        raise ValueError("expected_blocks must be a nonnegative integer")
+
     orig_hex = original_payload_hex.strip().upper()
     orig_bits = hex_to_bits(orig_hex, 32)
-    expected_bits = int(orig_bits.size)
+    payload_width = orig_bits.size
+    total_blocks = len(extracted.blocks)
+    valid_blocks = wrong_bits = compared_bits = covered_bits = 0
+    for index, block in enumerate(extracted.blocks):
+        if not block.sync_ok:
+            continue
+        valid_blocks += 1
+        if block.payload_bits is None:
+            continue
+        bits = np.asarray(block.payload_bits)
+        if bits.shape != orig_bits.shape or not np.all((bits == 0) | (bits == 1)):
+            continue
+        wrong_bits += int(np.count_nonzero(bits != orig_bits))
+        compared_bits += payload_width
+        if expected_blocks is not None and index < expected_blocks:
+            covered_bits += payload_width
 
-    meta = extracted.metadata or {}
-    total_blocks = int(meta.get("total_blocks") or len(extracted.blocks) or 0)
-    synced_blocks = [b for b in extracted.blocks if getattr(b, "sync_ok", False)]
-    valid_blocks = len(synced_blocks)
-    sync_rate = (valid_blocks / float(total_blocks)) if total_blocks > 0 else 0.0
-    frames_tested = int(meta.get("extracted_bits") or 0)
-    snr_db = compute_snr_db(clean_audio, marked_audio)
+    if extracted.error_code == "PAYLOAD_CONFLICT":
+        id_status = "conflict"
+    elif extracted.ok and extracted.payload_hex is not None:
+        id_status = "correct" if extracted.payload_hex == orig_hex else "incorrect"
+    else:
+        id_status = "unavailable"
 
-    if valid_blocks == 0:
-        return MetricsResult(
-            ber_synced=None,  # N/A，严禁写成 0.0
-            sync_success_rate=sync_rate,
-            coverage=0.0,
-            exact_match=False,
-            valid_blocks=0,
-            total_blocks=total_blocks,
-            frames_tested=frames_tested,
-            snr_db=snr_db,
-            time_s=float(seconds),
-            failure_reason=extracted.error_code or "NO_VALID_SYNC",
-            details={"expected_hex": orig_hex, "recovered_hex": extracted.payload_hex},
-        )
-
-    # 在所有同步通过的块上累计计算载荷 BER_synced
-    wrong_bits = 0
-    total_compared_bits = 0
-    for blk in synced_blocks:
-        blk_bits = getattr(blk, "payload_bits", None)
-        if blk_bits is None and getattr(blk, "payload_hex", None):
-            blk_arr = hex_to_bits(blk.payload_hex, expected_bits)
-        else:
-            blk_arr = np.asarray(blk_bits, dtype=np.uint8).ravel()
-        n = min(expected_bits, blk_arr.size)
-        wrong_bits += int(np.sum(orig_bits[:n] != blk_arr[:n]))
-        total_compared_bits += n
-
-    ber_synced = (wrong_bits / float(total_compared_bits)) if total_compared_bits > 0 else None
-    total_expected_bits = total_blocks * expected_bits
-    coverage = min(1.0, total_compared_bits / float(total_expected_bits)) if total_expected_bits > 0 else 0.0
-    exact_match = bool(extracted.ok and extracted.payload_hex == orig_hex)
-
-    failure_reason = None
-    if not exact_match:
-        failure_reason = extracted.error_code or "PAYLOAD_MISMATCH"
-
+    expected_bits = expected_blocks * payload_width if expected_blocks is not None else None
     return MetricsResult(
-        ber_synced=ber_synced,
-        sync_success_rate=sync_rate,
-        coverage=coverage,
-        exact_match=exact_match,
+        ber_synced=wrong_bits / compared_bits if compared_bits else None,
+        sync_success_rate=valid_blocks / total_blocks if total_blocks else None,
+        coverage=covered_bits / expected_bits if expected_bits else None,
+        exact_match=id_status == "correct",
+        id_status=id_status,
         valid_blocks=valid_blocks,
         total_blocks=total_blocks,
-        frames_tested=frames_tested,
-        snr_db=snr_db,
+        expected_blocks=expected_blocks,
+        expected_payload_bits=expected_bits,
+        wrong_bits=wrong_bits,
+        compared_bits=compared_bits,
+        covered_payload_bits=covered_bits if expected_blocks is not None else None,
+        extra_detected_blocks=max(0, total_blocks - expected_blocks) if expected_blocks is not None else None,
+        frames_tested=int(extracted.metadata.get("extracted_bits", 0)),
+        snr_db=compute_snr_db(clean_audio, marked_audio),
         time_s=float(seconds),
-        failure_reason=failure_reason,
-        details={
-            "expected_hex": orig_hex,
-            "recovered_hex": extracted.payload_hex,
-            "wrong_bits_across_synced_blocks": wrong_bits,
-            "compared_bits_across_synced_blocks": total_compared_bits,
-        },
+        failure_reason=extracted.error_code or {
+            "incorrect": "PAYLOAD_MISMATCH",
+            "unavailable": "NO_PAYLOAD",
+        }.get(id_status),
+        details={"expected_hex": orig_hex, "recovered_hex": extracted.payload_hex},
     )

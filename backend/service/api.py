@@ -28,6 +28,7 @@ from .engine_adapter import (
     make_reframe_context,
 )
 from .metrics import compute_snr_db
+from .waveform import save_waveform_compare_png
 
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024  # 30 MB
 TASK_TTL_SECONDS = int(os.getenv("TASK_TTL_SECONDS", "3600"))
@@ -71,45 +72,6 @@ def _safe_filename(name: str | None, fallback: str = "input.wav") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", Path(name).name)
     return cleaned or fallback
 
-
-
-def _save_waveform_compare_png(orig, marked, sr: int, out_path: Path) -> None:
-    import numpy as np
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    orig_ch = np.asarray(orig, dtype=np.float64)
-    marked_ch = np.asarray(marked, dtype=np.float64)
-    if orig_ch.ndim == 2:
-        orig_ch = orig_ch[:, 0]
-    if marked_ch.ndim == 2:
-        marked_ch = marked_ch[:, 0]
-
-    n = min(len(orig_ch), len(marked_ch))
-    orig_ch, marked_ch = orig_ch[:n], marked_ch[:n]
-    diff = marked_ch - orig_ch
-
-    step = max(1, n // 4000)
-    t = np.arange(0, n, step) / float(sr)
-
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 4.8), sharex=True, dpi=140)
-    ax1.plot(t, orig_ch[::step], label="Original (L)", color="#64748b", linewidth=0.8, alpha=0.85)
-    ax1.plot(t, marked_ch[::step], label="Watermarked (L)", color="#2563eb", linewidth=0.7, alpha=0.75)
-    ax1.set_title("Waveform Comparison: Original vs Watermarked")
-    ax1.set_ylabel("Amplitude")
-    ax1.legend(loc="upper right", fontsize=8)
-    ax1.grid(True, linestyle="--", alpha=0.35)
-
-    ax2.plot(t, diff[::step], label="Residual (Marked - Original)", color="#dc2626", linewidth=0.7)
-    ax2.set_xlabel("Time (s)")
-    ax2.set_ylabel("Difference")
-    ax2.legend(loc="upper right", fontsize=8)
-    ax2.grid(True, linestyle="--", alpha=0.35)
-
-    fig.tight_layout()
-    fig.savefig(out_path)
-    plt.close(fig)
 
 def _build_file_url(request: Request, task_id: str, filename: str) -> str:
     public_base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
@@ -225,7 +187,7 @@ async def process_audio(
                 "engine_summary": meta_summary,
             }
             waveform_name = "waveform_compare.png"
-            _save_waveform_compare_png(audio, marked, sr, task_dir / waveform_name)
+            save_waveform_compare_png(audio, reloaded, sr, task_dir / waveform_name)
             report_name = "report.json"
             (task_dir / report_name).write_text(
                 json.dumps(report, ensure_ascii=False, indent=2, default=str),
@@ -245,7 +207,7 @@ async def process_audio(
                         },
                         {
                             "kind": "image",
-                            "label": "?????????",
+                            "label": "Original vs. Watermarked Waveform",
                             "filename": waveform_name,
                             "url": _build_file_url(request, task_id, waveform_name),
                         },
