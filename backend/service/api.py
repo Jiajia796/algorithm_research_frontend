@@ -296,5 +296,5 @@ def download_artifact(task_id: str, filename: str) -> FileResponse:
     target = (STORAGE_ROOT / task_id / safe_name).resolve()
     if not str(target).startswith(str(STORAGE_ROOT)) or not target.is_file():
         return _error_response(404, "请求的文件不存在或已过期清理", "NOT_FOUND")  # type: ignore
-    media_type = "audio/wav" if safe_name.endswith(".wav") else "application/json"
+    media_type = {".wav": "audio/wav", ".png": "image/png"}.get(target.suffix, "application/json")
     return FileResponse(path=str(target), filename=safe_name, media_type=media_type)

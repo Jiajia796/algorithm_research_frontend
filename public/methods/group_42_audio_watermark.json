@@ -101,12 +101,12 @@
       "title": "双声道 WAV 10 bps 水印嵌入样例",
       "description": "本组用 Python 合成的 16 秒原创电子纯音乐。以 10 bps 嵌入 A1B2C3D4 后应用约 1 ms 边界平滑。PCM16 保存回读后，两组水印均通过同步校验并恢复该 ID。",
       "input": {
-        "src": "samples/group_42_audio_watermark/input.wav",
+        "src": "https://159.138.20.89/samples/group_42_audio_watermark/input.wav",
         "kind": "audio",
         "label": "原始音频"
       },
       "output": {
-        "src": "samples/group_42_audio_watermark/marked.wav",
+        "src": "https://159.138.20.89/samples/group_42_audio_watermark/marked.wav",
         "kind": "audio",
         "label": "嵌入后音频"
       },
@@ -122,6 +122,6 @@
   ],
   "adapter": {
     "type": "http",
-    "endpoint": "http://127.0.0.1:8000/process"
+    "endpoint": "https://159.138.20.89/process"
   }
 }
